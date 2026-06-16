@@ -1,0 +1,65 @@
+# syntax=docker/dockerfile:1
+# =============================================================================
+# Genesis real-time 3D viewer image — adds a headless display + browser viewing
+# stack on top of genesis-dev:h20.
+#
+# Why this image exists:
+#   This H20 host has NO display ($DISPLAY empty, no Xvfb, no desktop) and sudo
+#   needs a password, so we can't install desktop/VNC packages bare-metal. The
+#   Genesis viewer (show_viewer=True) uses pyglet + OpenGL and needs an X server.
+#   This incremental layer adds, INSIDE the container (root):
+#     - Xvfb          : a virtual X screen (:99) the viewer draws into
+#     - mesa GLX libs : OpenGL-over-X (GLX) — software (llvmpipe) rasterizer
+#     - fluxbox       : a tiny WM so the viewer window gets focus/decorations
+#     - x11vnc        : screen-scrapes :99 and serves it as VNC on :5900
+#     - noVNC+websockify : bridges VNC to WebSocket so a browser can view it
+#
+#   Chain at runtime:
+#     Genesis viewer (GLX) -> Xvfb :99 -> x11vnc :5900 -> websockify/noVNC :6080
+#                                                       -> browser http://host:6080/vnc.html
+#
+#   NOTE: under Xvfb the GL is software (llvmpipe, CPU). Physics still runs on the
+#   GPU (CUDA); only the viewer's rasterization is CPU. Fine for simple scenes,
+#   slow for heavy ones. GPU-accelerated GLX would need VirtualGL+EGL (not done).
+#
+# Build (incremental, fast — does NOT rebuild the heavy genesis-dev:h20 base):
+#   docker build -f docker-genesis/Dockerfile.viewer -t genesis-viewer:h20 .
+# =============================================================================
+FROM genesis-dev:h20
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# The mounted Genesis source has moved ahead of genesis-dev:h20's baked quadrants
+# (0.8.0): current source uses `qd.ndrange(..., axes=...)`, which needs quadrants
+# >= 1.0.2 (the pyproject now pins ==1.0.2; the host venv runs it fine on SM90).
+# Bump it here so the viewer image matches the source. --no-deps: numpy/torch are
+# already baked in; without it --force-reinstall tries to re-satisfy numpy from
+# pypi (which times out on this host). (When genesis-dev:h20 is itself rebuilt to
+# 1.0.2, this line becomes a harmless no-op.)
+RUN python3 -m pip install --no-cache-dir --no-deps --force-reinstall "quadrants==1.0.2"
+
+# Display + VNC + browser-bridge + GLX (software) stack.
+# apt is already pointed at the aliyun mirror in the base image.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        xvfb \
+        x11vnc \
+        novnc websockify \
+        fluxbox \
+        x11-utils mesa-utils \
+        libgl1-mesa-dri libglx-mesa0 \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# noVNC ships its client at /usr/share/novnc; make vnc.html the index so the
+# browser URL can be the bare host:port too.
+RUN if [ -f /usr/share/novnc/vnc.html ] && [ ! -e /usr/share/novnc/index.html ]; then \
+        ln -s /usr/share/novnc/vnc.html /usr/share/novnc/index.html ; \
+    fi
+
+COPY viewer_entry.sh /viewer_entry.sh
+RUN chmod +x /viewer_entry.sh
+
+# The viewer chain (Xvfb/x11vnc/websockify) is started by viewer_entry.sh, which
+# then chains into the original /entrypoint.sh (editable-install + gosu) before
+# exec'ing the user's command. run_viewer.sh wires this up via --entrypoint.
+ENTRYPOINT ["/viewer_entry.sh"]
+CMD ["bash"]

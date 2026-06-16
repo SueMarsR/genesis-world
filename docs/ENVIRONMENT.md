@@ -1,6 +1,6 @@
 # Genesis 环境验证报告 (本机 H20 / SM90)
 
-> 本文档记录 Genesis-world 1.0 在本机的**环境验证结果、完整启动设置与命令**,
+> 本文档记录 Genesis-world 1.1.0 在本机的**环境验证结果、完整启动设置与命令**,
 > 以及一次预览演示的产物。日常启动速查见 [`STARTUP.md`](./STARTUP.md);
 > 部署踩坑全史见仓库根的部署记忆与 `docker-genesis/README.md`。
 >
@@ -17,6 +17,7 @@
 | 物理仿真 (GPU) | ✅ 正常,~1100 FPS | `./run_genesis.sh` (宿主机 venv) |
 | 原生渲染 (pyrender 光栅化) | ✅ 出图/出视频,已验证 | `./run_docker.sh` (Docker) |
 | pyuipc / gs-nyx 导入 | ✅ 早已装好,smoke_test 三项全过 | Docker |
+| IPC 求解器示例 (可变形体/接触) | ✅ 跑通,CPU 后端 ~14–18 FPS | `genesis-ipc:h20` 镜像 (Docker) |
 | Madrona 批量渲染 | ✅ 已验证 (GPU 批渲染) | Docker / venv |
 | LuisaRender 路径追踪 | ⚠️ 环境回归,暂时坏了 (先不修) | Docker |
 | Nyx 路径追踪 | ❌ 上游 native bug | — (用 LuisaRender 替代,但当前也回归) |
@@ -70,7 +71,12 @@ GPU=3 ./run_genesis.sh your_script.py       # 手动指定 GPU 3
 | `NUMBA_CACHE_DIR=~/.cache/genesis-numba` | numba JIT 缓存重定向(仓库内 `__pycache__` 残留 root 写的 `.nbi/.nbc`,普通用户读不了会 PermissionError) |
 
 能力:刚体仿真、4096 并行环境、pyrender 光栅渲染、Madrona 批渲染。
-**不含**:pyuipc(可变形体)、LuisaRender / Nyx 路径追踪(这些要 Docker)。
+**不含**:pyuipc(可变形体 / IPC 求解器)、LuisaRender / Nyx 路径追踪(这些要 Docker)。
+
+> ⚠️ **IPC 求解器脚本(`examples/IPC_Solver/*.py` 等)不能用本方式跑。** IPCCoupler 依赖 `uipc`
+> (PyPI 包 `pyuipc`),其 wheel 要 glibc ≥ 2.34,本机 2.32 装不上。在 venv 里会报
+> `ImportError: Python module 'uipc' is required ... pip install pyuipc` —— 这个提示**有误导性**,
+> 照着装是装不上的,只能用方式二(Docker);同时它会 fall back 到 `gs.cpu`(Xeon)而非 GPU。
 
 ### 方式二:Docker —— 渲染 / 可变形体 / 光追
 
@@ -102,6 +108,23 @@ cd docker-genesis && docker compose build
 
 > LuisaRender 从源码编译、OIDN/NVCOMP 预下载等完整流程见 `docker-genesis/README.md`。
 
+#### IPC 求解器示例(可变形体 / 接触)—— 用 `genesis-ipc:h20`
+
+IPC 示例(`examples/IPC_Solver/*.py`)在基础镜像上还差两步,故另起一个增量镜像 + 离线资产:
+
+```bash
+docker build -f docker-genesis/Dockerfile.ipc -t genesis-ipc:h20 .   # 一次, 秒级增量层
+IMAGE=genesis-ipc:h20 GPU=3 ./run_docker.sh python examples/IPC_Solver/ipc_objects_falling.py
+```
+
+| 处理 | 原因 |
+|---|---|
+| `Dockerfile.ipc` force-reinstall `quadrants==1.0.2` | 基础镜像 baked 的 quadrants(0.8.0)缺 `ndrange(axes=)`,源码约束求解器要用 → 否则 build 报 `ndrange() got an unexpected keyword argument 'axes'` |
+| `run_docker.sh` 挂宿主 `~/.cache/huggingface`(只读)+ `HF_HUB_OFFLINE=1` | 容器无外网,示例的 `snapshot_download` 会 `Network is unreachable`;资产已在宿主 cache → 离线命中 |
+| 脚本里 Plane 用 `material=Rigid(coup_type="ipc_only")` | IPC 对 plane 只接受 `ipc_only`(已在 `ipc_objects_falling.py` 改好) |
+
+> IPC 在本机跑 **CPU 后端**(脚本 `gs.init(backend=gs.cpu)` 写死,上游如此);`GPU=N` 只选卡不改后端,~14–18 FPS 正常。
+
 ---
 
 ## 四、验证命令与结果
@@ -111,6 +134,10 @@ cd docker-genesis && docker compose build
 ```bash
 ./run_genesis.sh docker-genesis/smoke_test.py
 ```
+
+> ⚠️ `smoke_test.py` 是给 **Docker** 写的,会顺带测 `gs_nyx` / `uipc` 导入。在 venv 里跑它,
+> 这两项**必然 FAIL**(venv 不含可变形体/Nyx,见上文能力表),只要 `rigid sim` 那行 OK 即正常,
+> 不代表环境坏了。纯验物理用下面的最小自测脚本更干净。
 
 或最小自测脚本(球落地静止于 z≈0.2):
 
@@ -126,7 +153,7 @@ for _ in range(50):
 print("ball z =", float(ball.get_pos()[2]))   # ≈ 0.20
 ```
 
-**结果**:✅ GPU 后端 (gs.cuda),Genesis 1.0.0,球落地静止 z≈0.20,~1100 FPS。
+**结果**:✅ GPU 后端 (gs.cuda),Genesis 1.1.0,球落地静止 z≈0.20,~1100 FPS(2026-06-09 复测 ~1700 FPS)。
 
 ### 2) Docker 冒烟 (gs-nyx / pyuipc 导入 + 刚体仿真)
 
@@ -218,7 +245,11 @@ ffmpeg -y -i orbit.mp4 -vf "select=eq(n\,90)" -vframes 1 frame_090.png
 | 现象 | 原因 / 解法 |
 |---|---|
 | `ModuleNotFoundError: No module named 'quadrants'` | 用了系统/错误 Python;必须经 `./run_genesis.sh` 或 `./run_docker.sh` |
-| `import pyuipc` 失败 | import 名是 `uipc`,不是 `pyuipc` |
+| `import pyuipc` 失败 | import 名是 `uipc`,不是 `pyuipc`(包名 ≠ import 名) |
+| `ImportError: 'uipc' is required ... pip install pyuipc` | IPC 脚本跑在 venv 上了;venv 无 pyuipc 且本机 glibc 2.32 装不上,改用 `./run_docker.sh`(别真去 `pip install pyuipc`) |
+| `ndrange() got an unexpected keyword argument 'axes'`(IPC build 时) | 容器 quadrants 太旧;IPC 要用 `IMAGE=genesis-ipc:h20`(见上 IPC 小节) |
+| `ConnectError: Network is unreachable`(snapshot_download) | 容器无外网;`run_docker.sh` 已挂宿主 HF cache 离线读,确认资产在 `~/.cache/huggingface` |
+| IPC 报 `Plane ... only 'ipc_only' is supported` | IPC 的 Plane 要 `material=Rigid(coup_type="ipc_only")` |
 | `CUDA error 200 (INVALID_SOURCE)` 在 scene.step | 没设 `GENESIS_FORCE_MONOLITH_SOLVER=1`(用启动脚本即可) |
 | `PermissionError: ...__pycache__/*.nbi` | numba 缓存撞 root 残留;启动脚本已设 `NUMBA_CACHE_DIR` 绕开 |
 | `module 'genesis' has no attribute 'qd_float'` | 在 `gs.init()` 前直接 import 了子模块;先 `import genesis as gs` 再 `gs.init()` |

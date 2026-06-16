@@ -166,3 +166,16 @@ docker-genesis/render_out/
 
 # Nested genesis-nyx checkout has its own .git + unreadable cache; tracked separately
 genesis-nyx/
+
+# --- Uni-Genesis local dev artifacts (not for VCS) ---
+# vendored quadrants override (261M); rebuilt locally, see memory notes
+docker-genesis/qd_override/
+# generated render frames / preview html
+examples/video/
+examples/smoke_viz.html
+# large mesh exports kept on /nvme2, not in git
+docker-genesis/ipc_cloth.glb
+*.glb
+# python bytecode caches
+__pycache__/
+*.pyc
