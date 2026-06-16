@@ -1,0 +1,26 @@
+# Marble 场景注册表 (Scene Registry)
+#
+# 把易变的本地大文件路径与可复现的 Genesis 加载参数解耦。
+# 二进制 GLB 不进 git，存放于 /nvme2/matianyi/uni-genesis/marble_scenes/。
+# 仿真脚本只引用场景名: load_scene("industrial_warehouse")。
+#
+# 字段说明:
+#   glb        要加载的 GLB 绝对路径 (静态碰撞用途直接指 raw, 无需 processed 产物)
+#   role       用途标记 (static_collision_scene / visual_only / ...)
+#   fixed      是否固定刚体 (静态场景 = true)
+#   collision  是否参与碰撞
+#   convexify  是否凸化。凹形房间/仓库必须 false, 否则墙体被填成实心凸包
+#   decimate   是否简化网格。保留细节 = false (convexify=false 时本就默认 false)
+#   scale      缩放 (1.0 = 原始尺度, 1 unit = 1 m)
+#   注意: 不要设 euler/quat 做 Y-up->Z-up。GLB 由 Genesis morphs.Mesh 自动转 Z-up。
+
+[industrial_warehouse]
+glb       = "/nvme2/matianyi/uni-genesis/marble_scenes/raw/industrial_warehouse/industrial_warehouse_collider.glb"
+role      = "static_collision_scene"
+fixed     = true
+collision = true
+convexify = false
+decimate  = false
+scale     = 1.0
+source    = "https://marble.worldlabs.ai/world/35d2416e-59ce-4fe0-9172-0e45804b88e1"
+meta      = "/nvme2/matianyi/uni-genesis/marble_scenes/processed/industrial_warehouse/meta.json"

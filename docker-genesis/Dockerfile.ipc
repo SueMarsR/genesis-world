@@ -1,0 +1,33 @@
+# syntax=docker/dockerfile:1
+# =============================================================================
+# Genesis IPC image — adds the quadrants version the IPC solver needs on top of
+# genesis-dev:h20.
+#
+# Why this image exists:
+#   The IPC coupler / rigid constraint solver in the (mounted) Genesis source has
+#   moved ahead of genesis-dev:h20's baked quadrants: current source calls
+#   `qd.ndrange(..., axes=...)`, which the baked quadrants lacks ->
+#   `TypeError: ndrange() got an unexpected keyword argument 'axes'` during
+#   scene.build() kernel compilation. The pyproject now pins quadrants==1.0.2
+#   (the host venv runs it fine on SM90); this incremental layer bumps the
+#   container to match. Same fix as Dockerfile.viewer (line ~39).
+#
+#   --no-deps: numpy/torch are already baked in; without it --force-reinstall
+#   tries to re-satisfy numpy from PyPI, which times out on this host's network.
+#   --index-url: aliyun mirror (international egress is the bottleneck here).
+#   (When genesis-dev:h20 is itself rebuilt to 1.0.2, this line becomes a no-op.)
+#
+#   pyuipc / gs-nyx / the SM90 + NUMBA env are all inherited unchanged from the
+#   base image, so this image runs everything genesis-dev:h20 does, plus IPC.
+#
+# Build (incremental, fast — does NOT rebuild the heavy genesis-dev:h20 base):
+#   docker build -f docker-genesis/Dockerfile.ipc -t genesis-ipc:h20 .
+#
+# Run (IPC example) — IMAGE override + HF cache offline are handled by run_docker.sh:
+#   IMAGE=genesis-ipc:h20 GPU=3 ./run_docker.sh \
+#       python examples/IPC_Solver/ipc_objects_falling.py
+# =============================================================================
+FROM genesis-dev:h20
+
+RUN python3 -m pip install --no-cache-dir --no-deps --force-reinstall \
+        --index-url https://mirrors.aliyun.com/pypi/simple "quadrants==1.0.2"
