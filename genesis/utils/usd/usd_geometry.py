@@ -59,10 +59,18 @@ def parse_prim_geoms(
 
         # parse transform
         geom_Q, geom_S = context.compute_gs_transform(prim, link_prim)
-        geom_S *= morph.scale
+        # morph.scale 可标量或 3 向量 (各轴). 标量时按原样整体缩放; 3 向量时在 prim
+        # 局部坐标下逐轴缩放 (右乘 diag), 并对平移分量逐轴缩放。
+        _ms = np.atleast_1d(np.asarray(morph.scale, dtype=geom_S.dtype))
+        if _ms.size == 1:
+            geom_S = geom_S * float(_ms[0])
+            geom_Q[:3, 3] *= float(_ms[0])
+        else:
+            _ms3 = np.broadcast_to(_ms, (3,)).astype(geom_S.dtype)
+            geom_S = geom_S @ np.diag(_ms3)
+            geom_Q[:3, 3] *= _ms3
         geom_ST = np.eye(4, dtype=geom_S.dtype)
         geom_ST[:3, :3] = geom_S
-        geom_Q[:3, 3] *= morph.scale
         geom_id = context.get_prim_id(prim)
 
         # parse geometry
