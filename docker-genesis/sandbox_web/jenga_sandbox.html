@@ -1,0 +1,606 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jenga Interactive Sandbox · real Genesis physics</title>
+<!--
+  Interactive Jenga sandbox.
+
+  This page does ALL rendering locally with three.js (smooth 60 fps, free
+  camera). It does NO physics. Physics is computed by a headless Genesis
+  CPU-backend server (docker-genesis/jenga_ws_server.py) reached over a
+  WebSocket: the server streams each block's world pose every step, and this
+  page sends mouse-drag forces / pause / reset / gain commands back.
+
+  This is a SEPARATE page from the exam/task viewer on purpose — the
+  jenga task is P1 (simulating the rollout IS the answer), so a live
+  physics sandbox must never live on the answering page. Here it is fine:
+  this is a free play/explain surface, not the graded one.
+
+  NOTE: this file is NOT tracked by git and the viewer dir gets rewritten by
+  deploy/checkout — if it 404s, re-create it from docker-genesis (the source
+  of truth for this pair is Uni-Genesis: jenga_ws_server.py + this page).
+
+  Connect target: ?ws=<host:port>  (default window host : 6086)
+-->
+<link rel="modulepreload" href="/viewer/shared/vendor/three/0.160.0/build/three.module.js">
+<link rel="modulepreload" href="/viewer/shared/vendor/three/0.160.0/examples/jsm/controls/OrbitControls.js">
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #0d1117; color: #e6edf3;
+               font: 13px/1.4 ui-sans-serif, system-ui, -apple-system, sans-serif; }
+  #scene { display: block; width: 100vw; height: 100vh; }
+  #hud { position: fixed; top: 12px; left: 12px; z-index: 10;
+         background: rgba(22,27,34,.92); border: 1px solid #30363d;
+         border-radius: 10px; padding: 12px 14px; max-width: 340px;
+         box-shadow: 0 6px 24px rgba(0,0,0,.4); }
+  #hud h1 { font-size: 14px; margin: 0 0 8px; font-weight: 650; }
+  #hud .row { display: flex; gap: 8px; align-items: center; margin: 6px 0; flex-wrap: wrap; }
+  button { background: #21262d; color: #e6edf3; border: 1px solid #30363d;
+           border-radius: 7px; padding: 6px 12px; cursor: pointer; font-size: 12px; }
+  button:hover { background: #30363d; }
+  button.primary { background: #1f6feb; border-color: #1f6feb; }
+  button.primary:hover { background: #388bfd; }
+  button.warn { background: #6e2630; border-color: #8e3b46; }
+  button.warn:hover { background: #8e3b46; }
+  .pill { font-size: 11px; padding: 2px 8px; border-radius: 999px;
+          border: 1px solid #30363d; }
+  .pill.run { background: #14361f; border-color: #2ea043; color: #7ee787; }
+  .pill.pause { background: #3a2a14; border-color: #bb8009; color: #e3b341; }
+  .pill.dead { background: #3a1418; border-color: #f85149; color: #ffa198; }
+  input[type=range] { flex: 1; min-width: 110px; }
+  input[type=number] { width: 64px; background: #0d1117; color: #e6edf3;
+        border: 1px solid #30363d; border-radius: 6px; padding: 4px 6px; font-size: 12px; }
+  select { background: #0d1117; color: #e6edf3; border: 1px solid #30363d;
+        border-radius: 6px; padding: 4px 6px; font-size: 12px; }
+  .hint { color: #8b949e; font-size: 11px; margin-top: 8px; }
+  .hint b { color: #c9d1d9; font-weight: 600; }
+  #dragline { position: fixed; pointer-events: none; z-index: 9; }
+  .sec { border-top: 1px solid #30363d; margin-top: 10px; padding-top: 8px; }
+  .sec h2 { font-size: 12px; margin: 0 0 6px; color: #8b949e; font-weight: 600;
+        text-transform: uppercase; letter-spacing: .04em; }
+  label { color: #8b949e; font-size: 11px; }
+  .lbl { min-width: 58px; color: #c9d1d9; }
+  #sel-block { font-weight: 650; color: #58a6ff; }
+  /* metrics */
+  #metrics { font-variant-numeric: tabular-nums; }
+  .mrow { display: flex; justify-content: space-between; margin: 3px 0; }
+  .mrow .k { color: #8b949e; }
+  .mrow .v { color: #e6edf3; font-weight: 600; }
+  .v.bad { color: #ffa198; }
+  .v.ok { color: #7ee787; }
+  /* per-block bars */
+  #bars { margin-top: 6px; }
+  .bar { display: flex; align-items: center; gap: 6px; margin: 2px 0; font-size: 11px; }
+  .bar .id { width: 34px; color: #8b949e; }
+  .bar .track { flex: 1; height: 8px; background: #21262d; border-radius: 4px; overflow: hidden; }
+  .bar .fill { height: 100%; background: #1f6feb; width: 0; }
+  .bar.fell .fill { background: #f85149; }
+  .bar .d { width: 48px; text-align: right; color: #8b949e; }
+</style>
+</head>
+<body>
+<canvas id="scene"></canvas>
+<svg id="dragline" width="100%" height="100%">
+  <line id="dragseg" x1="0" y1="0" x2="0" y2="0" stroke="#58a6ff" stroke-width="2"
+        stroke-dasharray="6 4" style="display:none"/>
+</svg>
+
+<div id="hud">
+  <h1>🧱 Jenga sandbox <span id="status" class="pill dead">connecting…</span></h1>
+  <div class="row">
+    <button id="btn-play" class="primary">▶ Resume</button>
+    <button id="btn-step">⏭ Step</button>
+    <button id="btn-reset" class="warn">⟲ Reset</button>
+  </div>
+
+  <!-- controlled-force panel: define exactly which block, how much, what
+       angle, impulse vs sustained → physics reacts; compare placements -->
+  <div class="sec">
+    <h2>Apply force (controlled)</h2>
+    <div class="row">
+      <span class="lbl">Block</span>
+      <span id="sel-block">— click a block —</span>
+    </div>
+    <div class="row">
+      <span class="lbl">Force</span>
+      <input id="f-mag" type="range" value="50" min="0" max="120" step="5">
+      <span id="f-mag-val">50 N</span>
+    </div>
+    <div class="row">
+      <span class="lbl">Heading</span>
+      <input id="f-deg" type="range" value="0" min="-180" max="180" step="15">
+      <span id="f-deg-val">0° (+x)</span>
+    </div>
+    <div class="row">
+      <span class="lbl">Up/Down</span>
+      <input id="f-up" type="range" value="0" min="-120" max="120" step="5">
+      <span id="f-up-val">0 N</span>
+    </div>
+    <div class="row">
+      <span class="lbl">Mode</span>
+      <select id="f-mode">
+        <option value="impulse">impulse (a flick)</option>
+        <option value="sustained">sustained (push)</option>
+      </select>
+    </div>
+    <div class="row" id="dur-row" style="display:none">
+      <span class="lbl">Duration</span>
+      <input id="f-dur" type="number" value="0.5" min="0.05" max="5" step="0.05"> <label>s</label>
+    </div>
+    <div class="row">
+      <button id="btn-apply" class="primary">⚡ Apply to block</button>
+    </div>
+  </div>
+
+  <!-- live result metrics -->
+  <div class="sec" id="metrics">
+    <h2>Result</h2>
+    <div class="mrow"><span class="k">Toppled?</span><span class="v" id="m-toppled">—</span></div>
+    <div class="mrow"><span class="k">Blocks fallen</span><span class="v" id="m-fallen">0 / 6</span></div>
+    <div class="mrow"><span class="k">Top height</span><span class="v" id="m-top">100%</span></div>
+    <div id="bars"></div>
+  </div>
+
+  <div class="sec">
+    <div class="row">
+      <label for="offset">Tower lean</label>
+      <input id="offset" type="range" min="0" max="0.05" step="0.005" value="0">
+      <span id="offsetval">straight</span>
+    </div>
+    <div class="row">
+      <button id="btn-view-front">Front</button>
+      <button id="btn-view-side">Side</button>
+      <button id="btn-view-iso">Iso</button>
+    </div>
+  </div>
+
+  <div class="hint">
+    <b>Click</b> a block to select it, set force/angle/mode, <b>Apply</b>.
+    Or <b>left-drag</b> a block to push it freehand. Compare: same force on
+    the top vs a middle block → watch <b>blocks fallen</b> change.<br>
+    Orbit: right-drag · zoom: scroll.
+  </div>
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "/viewer/shared/vendor/three/0.160.0/build/three.module.js",
+    "three/addons/": "/viewer/shared/vendor/three/0.160.0/examples/jsm/"
+  }
+}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// ── connection target ──────────────────────────────────────────────────
+// Default: same-origin WS path through the front proxy on this very port
+// (the dedicated physics port 6086 is firewalled off from clients; the
+// proxy multiplexes the WS onto 8080). Override with ?ws=host:port for a
+// direct connection, or ?wspath=/foo to change the path.
+const params = new URLSearchParams(location.search);
+const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+let wsURL;
+if (params.get('ws')) {
+  wsURL = `ws://${params.get('ws')}`;
+} else {
+  const path = params.get('wspath') || '/jenga-ws';
+  wsURL = `${wsProto}//${location.host}${path}`;
+}
+
+// ── three.js scene ──────────────────────────────────────────────────────
+const canvas = document.getElementById('scene');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0d1117);
+
+const camera = new THREE.PerspectiveCamera(45, 1, 0.01, 100);
+const controls = new OrbitControls(camera, canvas);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.target.set(0, 0, 0.18);
+// right-drag = orbit so left-drag is free for picking blocks
+controls.mouseButtons = {
+  LEFT: null,
+  MIDDLE: THREE.MOUSE.DOLLY,
+  RIGHT: THREE.MOUSE.ROTATE,
+};
+
+// Genesis is Z-up; three.js default is Y-up. Put the whole world under a
+// group rotated so Genesis +Z maps to three.js +Y (and keep a right-handed
+// frame). Then we feed Genesis poses straight in.
+const world = new THREE.Group();
+world.rotation.x = -Math.PI / 2;   // Z-up -> Y-up
+scene.add(world);
+
+// lights
+scene.add(new THREE.HemisphereLight(0xbcd0ff, 0x202830, 0.9));
+const dir = new THREE.DirectionalLight(0xffffff, 1.6);
+dir.position.set(3, 5, 4);
+dir.castShadow = true;
+dir.shadow.mapSize.set(1024, 1024);
+dir.shadow.camera.near = 0.5; dir.shadow.camera.far = 20;
+dir.shadow.camera.left = -2; dir.shadow.camera.right = 2;
+dir.shadow.camera.top = 2; dir.shadow.camera.bottom = -2;
+scene.add(dir);
+
+// ground (in world/Genesis frame: the z=0 plane)
+const ground = new THREE.Mesh(
+  new THREE.PlaneGeometry(8, 8),
+  new THREE.MeshStandardMaterial({ color: 0x161b22, roughness: 1 })
+);
+ground.receiveShadow = true;
+world.add(ground);
+const grid = new THREE.GridHelper(4, 40, 0x30363d, 0x21262d);
+grid.rotation.x = Math.PI / 2;     // GridHelper is XZ by default; make it XY (Genesis floor)
+world.add(grid);
+
+// ── heading reference: +x / +y axis arrows on the floor (Genesis frame) ──
+// Force "heading" is measured in this plane: 0° = +x (red), 90° = +y (green).
+// Without these the user can't tell which way a heading points.
+function addAxisArrow(dir, color, label) {
+  const arrow = new THREE.ArrowHelper(dir, new THREE.Vector3(0, 0, 0.002),
+                                      0.42, color, 0.09, 0.05);
+  world.add(arrow);
+  // text sprite at the tip
+  const c = document.createElement('canvas'); c.width = 128; c.height = 64;
+  const g = c.getContext('2d');
+  g.fillStyle = '#' + color.toString(16).padStart(6, '0');
+  g.font = 'bold 44px sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillText(label, 64, 32);
+  const tex = new THREE.CanvasTexture(c);
+  const spr = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest: false }));
+  spr.position.copy(dir).multiplyScalar(0.5); spr.position.z += 0.04;
+  spr.scale.set(0.12, 0.06, 1);
+  world.add(spr);
+}
+addAxisArrow(new THREE.Vector3(1, 0, 0), 0xff5555, '+x 0°');
+addAxisArrow(new THREE.Vector3(0, 1, 0), 0x55cc55, '+y 90°');
+
+// Live force-direction arrow, anchored at the selected block, showing the
+// heading currently set in the panel. Hidden until a block is selected.
+const forceArrow = new THREE.ArrowHelper(
+  new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 0, 0), 0.25, 0xffd166, 0.06, 0.04);
+forceArrow.visible = false;
+world.add(forceArrow);
+
+// ── blocks (created from the server "hello" message) ───────────────────
+const blocks = [];                 // THREE.Mesh per block, index = block id
+const BLOCK_COLORS = [0xe3b341, 0xdb6d28, 0xa371f7, 0x58a6ff, 0x2ea043, 0xf778ba];
+let nLevels = 6;
+let selected = null;               // currently selected block id (for panel)
+
+function buildBlocks(defs) {
+  for (const m of blocks) world.remove(m);
+  blocks.length = 0;
+  defs.forEach((d, i) => {
+    const [sx, sy, sz] = d.size;
+    const geo = new THREE.BoxGeometry(sx, sy, sz);
+    const mat = new THREE.MeshStandardMaterial({
+      color: BLOCK_COLORS[i % BLOCK_COLORS.length],
+      roughness: 0.55, metalness: 0.05,
+      emissive: 0x000000,
+    });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    mesh.userData.blockId = d.id;
+    world.add(mesh);
+    blocks[d.id] = mesh;
+  });
+  buildBars(defs.length);
+}
+
+function selectBlock(id) {
+  selected = id;
+  blocks.forEach((m, i) => {
+    if (m) m.material.emissive.setHex(i === id ? 0x335577 : 0x000000);
+  });
+  const lvl = id != null ? `level ${id + 1} (${id === nLevels - 1 ? 'top' : id === 0 ? 'bottom' : 'mid'})` : '';
+  document.getElementById('sel-block').textContent =
+    id != null ? `#${id} — ${lvl}` : '— click a block —';
+  updateForceArrow();
+}
+
+function applyPose(poses) {
+  poses.forEach((p, i) => {
+    const mesh = blocks[i];
+    if (!mesh) return;
+    mesh.position.set(p[0], p[1], p[2]);
+    // server quat order is [qw, qx, qy, qz]; three.js wants (x, y, z, w)
+    mesh.quaternion.set(p[4], p[5], p[6], p[3]);
+  });
+}
+
+// ── camera presets ──────────────────────────────────────────────────────
+function setView(kind) {
+  const r = 1.4;
+  if (kind === 'front') camera.position.set(r, 0.0, 0.45);
+  else if (kind === 'side') camera.position.set(0.0, -r, 0.45);
+  else camera.position.set(r * 0.8, -r * 0.8, r * 0.7);      // iso
+  controls.target.set(0, 0, 0.18);
+  controls.update();
+}
+setView('iso');
+
+// ── WebSocket ───────────────────────────────────────────────────────────
+let ws = null;
+const statusEl = document.getElementById('status');
+const playBtn = document.getElementById('btn-play');
+
+function setStatus(text, cls) {
+  statusEl.textContent = text;
+  statusEl.className = 'pill ' + cls;
+}
+
+function send(obj) {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+}
+
+function connect() {
+  setStatus(`connecting ${wsURL}…`, 'dead');
+  ws = new WebSocket(wsURL);
+  ws.onopen = () => {
+    setStatus('connected', 'run');
+    // The backend is a single shared instance that keeps stepping; a prior
+    // visitor may have left it mid-topple at some lean. Reset to a clean,
+    // straight (stable) tower so every page load starts the same way.
+    send({ type: 'reset', offset: 0 });
+  };
+  ws.onclose = (e) => {
+    setStatus(`disconnected (${wsURL}, code ${e.code})`, 'dead');
+    setTimeout(connect, 1500);
+  };
+  ws.onerror = () => setStatus(`cannot reach ${wsURL}`, 'dead');
+  ws.onmessage = (ev) => {
+    const msg = JSON.parse(ev.data);
+    if (msg.type === 'hello') {
+      nLevels = msg.n_levels || msg.blocks.length;
+      buildBlocks(msg.blocks);
+      // Cap the Force slider to the server's safe force ceiling.
+      if (msg.gain_range && msg.gain_range[1]) {
+        fMagEl.max = msg.gain_range[1];
+      }
+      updateForceReadouts();
+      if (msg.offset_max != null) offsetEl.max = msg.offset_max;
+      if (msg.offset != null) {
+        offsetEl.value = msg.offset;
+        document.getElementById('offsetval').textContent = offsetLabel(msg.offset);
+      }
+    } else if (msg.type === 'state') {
+      applyPose(msg.pose);
+      const running = msg.running;
+      const busy = (msg.active_forces && msg.active_forces.length) ? ' ⚡' : '';
+      setStatus((running ? 'running' : 'paused') + busy, running ? 'run' : 'pause');
+      playBtn.textContent = running ? '⏸ Pause' : '▶ Resume';
+      playBtn.dataset.running = running ? '1' : '0';
+      if (msg.metrics) renderMetrics(msg.metrics);
+    }
+  };
+}
+connect();
+
+// ── HUD wiring ──────────────────────────────────────────────────────────
+playBtn.onclick = () => send({ type: playBtn.dataset.running === '1' ? 'pause' : 'resume' });
+document.getElementById('btn-step').onclick = () => send({ type: 'step_once' });
+document.getElementById('btn-reset').onclick = () => send({ type: 'reset' });
+document.getElementById('btn-view-front').onclick = () => setView('front');
+document.getElementById('btn-view-side').onclick = () => setView('side');
+document.getElementById('btn-view-iso').onclick = () => setView('iso');
+
+// Force / Heading / Up-Down sliders: update their readouts live and refresh
+// the on-screen force arrow. The Force slider is also the magnitude used by
+// mouse-drag, so there is a single source of truth for "how hard".
+const fMagEl = document.getElementById('f-mag');
+const fDegEl = document.getElementById('f-deg');
+const fUpEl = document.getElementById('f-up');
+function fmtHeading(d) {
+  if (d === 0) return '0° (+x)';
+  if (d === 90) return '90° (+y)';
+  if (d === -90) return '-90° (-y)';
+  if (d === 180 || d === -180) return '180° (-x)';
+  return `${d}°`;
+}
+function updateForceReadouts() {
+  document.getElementById('f-mag-val').textContent = `${fMagEl.value} N`;
+  document.getElementById('f-deg-val').textContent = fmtHeading(parseInt(fDegEl.value));
+  document.getElementById('f-up-val').textContent = `${fUpEl.value} N`;
+}
+updateForceReadouts();
+
+// Tower lean: changing it re-lays-out the tower (reset with a new offset).
+// 0 = straight/stable; higher = more likely to self-topple.
+const offsetEl = document.getElementById('offset');
+function offsetLabel(v) {
+  if (v < 0.001) return 'straight (stable)';
+  if (v >= 0.04) return `${v.toFixed(3)} (unstable!)`;
+  return `${v.toFixed(3)} (leaning)`;
+}
+offsetEl.oninput = () => {
+  document.getElementById('offsetval').textContent = offsetLabel(parseFloat(offsetEl.value));
+};
+offsetEl.onchange = () => {
+  send({ type: 'reset', offset: parseFloat(offsetEl.value) });
+};
+
+// ── metrics rendering ─────────────────────────────────────────────────────
+function buildBars(n) {
+  const host = document.getElementById('bars');
+  host.innerHTML = '';
+  for (let i = 0; i < n; i++) {
+    const lvl = i === n - 1 ? 'top' : i === 0 ? 'btm' : `L${i + 1}`;
+    host.insertAdjacentHTML('beforeend',
+      `<div class="bar" id="bar-${i}"><span class="id">#${i} ${lvl}</span>` +
+      `<span class="track"><span class="fill"></span></span>` +
+      `<span class="d">0.00</span></div>`);
+  }
+}
+
+function renderMetrics(m) {
+  const t = document.getElementById('m-toppled');
+  t.textContent = m.toppled ? 'YES' : 'no';
+  t.className = 'v ' + (m.toppled ? 'bad' : 'ok');
+  const f = document.getElementById('m-fallen');
+  f.textContent = `${m.n_fallen} / ${m.n_total}`;
+  f.className = 'v ' + (m.n_fallen > 0 ? 'bad' : 'ok');
+  document.getElementById('m-top').textContent = `${Math.round(m.top_height_ratio * 100)}%`;
+  // per-block displacement bars (normalize to ~0.5 m full scale)
+  if (m.disp) {
+    m.disp.forEach((d, i) => {
+      const bar = document.getElementById(`bar-${i}`);
+      if (!bar) return;
+      bar.querySelector('.fill').style.width = `${Math.min(d / 0.5, 1) * 100}%`;
+      bar.querySelector('.d').textContent = d.toFixed(2);
+      bar.classList.toggle('fell', !!(m.fallen && m.fallen[i]));
+    });
+  }
+}
+
+// ── controlled-force panel ─────────────────────────────────────────────────
+const modeEl = document.getElementById('f-mode');
+modeEl.onchange = () => {
+  document.getElementById('dur-row').style.display =
+    modeEl.value === 'sustained' ? '' : 'none';
+};
+
+// Compose a Genesis-frame world force from magnitude + heading + vertical.
+// heading 0° = +x, 90° = +y (Genesis floor plane); z is the explicit up/down.
+function composeForce() {
+  const mag = parseFloat(document.getElementById('f-mag').value) || 0;
+  const deg = parseFloat(document.getElementById('f-deg').value) || 0;
+  const up = parseFloat(document.getElementById('f-up').value) || 0;
+  const rad = deg * Math.PI / 180;
+  return [mag * Math.cos(rad), mag * Math.sin(rad), up];
+}
+
+// Draw the yellow force arrow from the selected block, pointing along the
+// panel's current heading — so the user sees exactly where the force goes.
+function updateForceArrow() {
+  if (selected == null || !blocks[selected]) { forceArrow.visible = false; return; }
+  const f = composeForce();
+  const v = new THREE.Vector3(f[0], f[1], f[2]);
+  if (v.length() < 1e-6) { forceArrow.visible = false; return; }
+  forceArrow.visible = true;
+  forceArrow.position.copy(blocks[selected].position);
+  forceArrow.setDirection(v.clone().normalize());
+  forceArrow.setLength(0.12 + Math.min(v.length() / 120, 1) * 0.25, 0.06, 0.04);
+}
+['f-mag', 'f-deg', 'f-up'].forEach(id =>
+  document.getElementById(id).addEventListener('input', () => {
+    updateForceReadouts();
+    updateForceArrow();
+  }));
+
+document.getElementById('btn-apply').onclick = () => {
+  if (selected == null) { flashSelect(); return; }
+  const force = composeForce();
+  const mode = modeEl.value;
+  const cmd = { type: 'apply_force', id: selected, force, mode };
+  if (mode === 'sustained') cmd.duration_s = parseFloat(document.getElementById('f-dur').value) || 0.5;
+  send(cmd);
+};
+
+function flashSelect() {
+  const el = document.getElementById('sel-block');
+  el.style.color = '#f85149';
+  setTimeout(() => { el.style.color = ''; }, 600);
+}
+
+// ── drag-to-push ─────────────────────────────────────────────────────────
+// Left-press on a block starts a drag. The 2D drag vector (screen px) is
+// converted to a world-frame force on a *horizontal* plane through the
+// block (so dragging pushes sideways like a finger flick), scaled by gain.
+const raycaster = new THREE.Raycaster();
+const ndc = new THREE.Vector2();
+const dragSeg = document.getElementById('dragseg');
+let drag = null;   // { id, startX, startY }
+
+function pickBlock(ev) {
+  const rect = canvas.getBoundingClientRect();
+  ndc.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
+  ndc.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
+  raycaster.setFromCamera(ndc, camera);
+  const hits = raycaster.intersectObjects(blocks.filter(Boolean), false);
+  return hits.length ? hits[0].object.userData.blockId : null;
+}
+
+canvas.addEventListener('pointerdown', (ev) => {
+  if (ev.button !== 0) return;            // left only; right-drag still orbits
+  const id = pickBlock(ev);
+  if (id == null) return;
+  selectBlock(id);                        // a press on a block also selects it
+  drag = { id, startX: ev.clientX, startY: ev.clientY };
+  controls.enabled = false;
+  dragSeg.style.display = '';
+  dragSeg.setAttribute('x1', ev.clientX); dragSeg.setAttribute('y1', ev.clientY);
+  dragSeg.setAttribute('x2', ev.clientX); dragSeg.setAttribute('y2', ev.clientY);
+  canvas.setPointerCapture(ev.pointerId);
+});
+
+canvas.addEventListener('pointermove', (ev) => {
+  if (!drag) return;
+  dragSeg.setAttribute('x2', ev.clientX); dragSeg.setAttribute('y2', ev.clientY);
+});
+
+canvas.addEventListener('pointerup', (ev) => {
+  if (!drag) return;
+  const dx = ev.clientX - drag.startX;
+  const dy = ev.clientY - drag.startY;
+  const dragPx = Math.hypot(dx, dy);
+  if (dragPx > 4) {
+    // Map the screen drag (px) to a world-frame force. The screen-space
+    // drag is interpreted in the camera's right/up basis (screen +y is
+    // down, hence -up), giving a direction in three.js world space; then
+    // we rotate it into the WORLD group's frame (= Genesis frame) by the
+    // inverse of the group rotation.
+    const camRight = new THREE.Vector3();
+    const camUp = new THREE.Vector3();
+    camera.matrixWorld.extractBasis(camRight, camUp, new THREE.Vector3());
+    const fThree = new THREE.Vector3()
+      .addScaledVector(camRight, dx)
+      .addScaledVector(camUp, -dy);
+    const inv = new THREE.Quaternion().copy(world.quaternion).invert();
+    const fWorld = fThree.applyQuaternion(inv);
+    // Damp the vertical (Genesis +z) component so a drag is a believable
+    // sideways shove rather than yanking the block off the tower.
+    fWorld.z *= 0.25;
+    if (fWorld.length() > 1e-6) {
+      // Magnitude = the Force slider (single source of truth), scaled by how
+      // far you dragged (saturating at ~120 px) so a longer drag = harder.
+      const mag = parseFloat(fMagEl.value) * Math.min(dragPx / 120, 1.0);
+      fWorld.normalize().multiplyScalar(mag);
+      send({ type: 'drag', id: drag.id, force: [fWorld.x, fWorld.y, fWorld.z] });
+    }
+  }
+  drag = null;
+  controls.enabled = true;
+  dragSeg.style.display = 'none';
+  canvas.releasePointerCapture(ev.pointerId);
+});
+
+// ── resize + render loop ────────────────────────────────────────────────
+function resize() {
+  const w = innerWidth, h = innerHeight;
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize);
+resize();
+
+function loop() {
+  requestAnimationFrame(loop);
+  controls.update();
+  if (forceArrow.visible) updateForceArrow();   // track the moving block
+  renderer.render(scene, camera);
+}
+loop();
+</script>
+</body>
+</html>
