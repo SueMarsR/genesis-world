@@ -106,8 +106,20 @@ def layout_for_offset(offset: float):
             for i in range(N_LEVELS)]
 
 
-def build_scene(offset: float):
-    """Build the (headless, CPU) Jenga scene and return (scene, blocks)."""
+# Per-block densities (kg/m³) for the weight-reasoning task. The block volume
+# is 0.12·0.12·0.06 = 8.64e-4 m³, so e.g. rho=700 → ~0.605 kg. The agent does
+# NOT see these; it must infer relative mass by pushing blocks and measuring
+# how much they accelerate (F = m·a). Distinct values so masses are separable.
+DEFAULT_DENSITIES = [400.0, 1500.0, 700.0, 2500.0, 1000.0, 1800.0]
+BLOCK_VOLUME = BLOCK[0] * BLOCK[1] * BLOCK[2]
+
+
+def build_scene(offset: float, densities=None):
+    """Build the (headless, CPU) Jenga scene and return (scene, blocks).
+
+    Each block gets its own density (→ its own mass) so the tower can pose a
+    weight-estimation task: same size, different (hidden) mass.
+    """
     gs.init(backend=gs.cpu)
 
     scene = gs.Scene(
@@ -116,9 +128,14 @@ def build_scene(offset: float):
     )
     scene.add_entity(gs.morphs.Plane())
 
+    rhos = densities or DEFAULT_DENSITIES
     blocks = []
-    for (x, y, z) in layout_for_offset(offset):
-        blocks.append(scene.add_entity(gs.morphs.Box(pos=(x, y, z), size=BLOCK)))
+    for i, (x, y, z) in enumerate(layout_for_offset(offset)):
+        rho = float(rhos[i % len(rhos)])
+        blocks.append(scene.add_entity(
+            gs.morphs.Box(pos=(x, y, z), size=BLOCK),
+            material=gs.materials.Rigid(rho=rho),
+        ))
 
     scene.build(n_envs=1)
     return scene, blocks
@@ -155,9 +172,14 @@ def read_poses(blocks):
 class Sandbox:
     """Owns the scene + simulation state; one instance per server process."""
 
-    def __init__(self, offset: float):
-        self.scene, self.blocks = build_scene(offset)
+    def __init__(self, offset: float, densities=None):
+        self.scene, self.blocks = build_scene(offset, densities)
         self.offset = offset          # current tower lean (slider-adjustable)
+        # True per-block mass (kg), read from the solver after build. This is
+        # the ground truth the weight-reasoning agent must INFER, not read.
+        self.mass = np.array([
+            float(np.asarray(b.get_links_inertial_mass().cpu()).reshape(-1)[0])
+            for b in self.blocks])
         self.init_pose = capture_initial_pose(self.blocks)
         # Baseline (initial centres) for metrics — height + horizontal origin.
         self.init_pos = np.array([p.copy() for p, _ in self.init_pose])  # (N,3)
@@ -175,6 +197,10 @@ class Sandbox:
         # block that fell and rolled back up still counts (matches "did it
         # leave the tower" intent).
         self._fallen_latch = np.zeros(len(self.blocks), dtype=bool)
+        # Result of the most recent `measure` experiment (or None). Surfaced in
+        # state_msg so the MCP can read it back.
+        self._last_measure = None
+        self._reveal_masses = False   # set by reveal_masses cmd, one-shot
 
     # ── command handling ────────────────────────────────────────────────
     def handle(self, msg: dict):
@@ -200,6 +226,11 @@ class Sandbox:
                 pass
         elif t == "step_once":
             self._advance()
+        elif t == "measure":
+            self._measure_response(msg)
+        elif t == "reveal_masses":
+            # one-shot: attach ground-truth masses to the next state frame
+            self._reveal_masses = True
         elif t in ("drag", "apply_force"):
             self._handle_force(msg)
 
@@ -228,6 +259,58 @@ class Sandbox:
         self._sustained.clear()
         self._impulse.clear()
         self._fallen_latch[:] = False
+
+    def _measure_response(self, msg: dict):
+        """Controlled F = m·a probe on ONE block, for weight inference.
+
+        Lays the tower flat-reset, then applies a known horizontal force to the
+        target block for a brief window WITHOUT gravity coupling dominating
+        (short burst, measure early displacement). Returns the measured
+        acceleration so an agent can estimate mass = F / a. Result is stashed
+        in self._last_measure and surfaced via state_msg.
+
+        msg: {id, newtons?:float (default 20), steps?:int (default 6)}
+        """
+        bid = msg.get("id")
+        if not (isinstance(bid, int) and 0 <= bid < len(self.blocks)):
+            return
+        newtons = float(msg.get("newtons", 20.0))
+        newtons = float(np.clip(newtons, 1.0, FORCE_MAX_N))
+        # 1 step = the free-acceleration window: the block's instantaneous
+        # response to the known force BEFORE stack contacts/friction react, so
+        # F/a recovers its own mass exactly (verified to 0% error for every
+        # block incl. the load-bearing bottom one; ≥2 steps lets neighbours
+        # resist and the estimate drifts, especially for lower blocks).
+        n_steps = int(np.clip(int(msg.get("steps", 1)), 1, 30))
+
+        # Clean, settled baseline at the current lean.
+        self._do_reset()
+        b = self.blocks[bid]
+        link = [b.base_link_idx]
+        p0 = np.asarray(b.get_pos().cpu()).reshape(-1)[:3].copy()
+        v0 = np.asarray(b.get_vel().cpu()).reshape(-1)[:3].copy()
+        # Apply +x force each step for the window; integrate the response.
+        f = np.array([newtons, 0.0, 0.0], dtype=np.float32)
+        for _ in range(n_steps):
+            self._solver.apply_links_external_force(f, links_idx=link, ref="link_com")
+            self.scene.step()
+        p1 = np.asarray(b.get_pos().cpu()).reshape(-1)[:3].copy()
+        v1 = np.asarray(b.get_vel().cpu()).reshape(-1)[:3].copy()
+        dt_win = n_steps * DT
+        # acceleration along the push axis from the velocity change
+        accel_x = float((v1[0] - v0[0]) / dt_win)
+        disp_x = float(p1[0] - p0[0])
+        est_mass = float(newtons / accel_x) if abs(accel_x) > 1e-6 else None
+        self._last_measure = {
+            "block_id": bid,
+            "applied_force_N": round(newtons, 3),
+            "window_s": round(dt_win, 3),
+            "accel_x_m_s2": round(accel_x, 4),
+            "disp_x_m": round(disp_x, 4),
+            "est_mass_kg": round(est_mass, 4) if est_mass is not None else None,
+        }
+        # leave the tower reset & paused afterwards (a probe shouldn't wreck it)
+        self._do_reset()
 
     def _handle_force(self, msg: dict):
         """Register a force on a block. Shared by mouse-drag (`drag`, always
@@ -354,6 +437,8 @@ class Sandbox:
             "pose": read_poses(self.blocks),
             "metrics": self.metrics(),
             "active_forces": active,
+            "last_measure": self._last_measure,
+            "masses": (self.masses_truth() if self._reveal_masses else None),
         }
 
     def hello_msg(self):
@@ -365,7 +450,17 @@ class Sandbox:
             "n_levels": N_LEVELS,
             "offset": self.offset,
             "offset_max": OFFSET_MAX,
+            "block_volume_m3": round(BLOCK_VOLUME, 6),
+            # dimensions are KNOWN to the agent; mass is the hidden unknown
             "blocks": [{"id": i, "size": list(BLOCK)} for i in range(len(self.blocks))],
+        }
+
+    def masses_truth(self):
+        """Ground-truth per-block mass (kg). Exposed only via an explicit
+        reveal — for grading a weight-estimate, not for the agent to read."""
+        return {
+            "block_volume_m3": round(BLOCK_VOLUME, 6),
+            "mass_kg": [round(float(m), 4) for m in self.mass],
         }
 
 
