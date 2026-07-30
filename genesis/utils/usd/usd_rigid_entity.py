@@ -137,6 +137,11 @@ def _parse_link(
     l_info["name"] = str(link.GetPath())
     l_info["invweight"] = np.full((2,), fill_value=-1.0)
 
+    # morph.scale 可标量或 3 向量; 关节限位/qpos 沿单一关节轴, 只能用等效均匀标量。
+    _scale_arr = np.atleast_1d(np.asarray(morph.scale, dtype=gs.np_float))
+    _scale_vec3 = np.broadcast_to(_scale_arr, (3,)).astype(gs.np_float)
+    _scale_uni = float(np.prod(_scale_vec3) ** (1.0 / 3.0))
+
     # parse link fixed state
     link_fixed = False
     if link.HasAPI(UsdPhysics.RigidBodyAPI):
@@ -325,8 +330,8 @@ def _parse_link(
                     upper_limit_attr = joint.GetUpperLimitAttr()
                     lower_limit = lower_limit_attr.Get() if lower_limit_attr.HasValue() else -np.inf
                     upper_limit = upper_limit_attr.Get() if upper_limit_attr.HasValue() else np.inf
-                j_info["dofs_limit"] = np.asarray([[lower_limit, upper_limit]], dtype=gs.np_float) * morph.scale
-                j_info["init_qpos"] *= morph.scale
+                j_info["dofs_limit"] = np.asarray([[lower_limit, upper_limit]], dtype=gs.np_float) * _scale_uni
+                j_info["init_qpos"] *= _scale_uni
 
         else:
             j_info["dofs_stiffness"] = np.zeros(n_dofs, dtype=gs.np_float)
@@ -360,7 +365,7 @@ def _parse_link(
                 j_info["dofs_motion_ang"] = np.eye(6, 3, -3)
                 j_info["dofs_motion_vel"] = np.eye(6, 3)
                 j_info["dofs_limit"] = np.tile([-np.inf, np.inf], (6, 1))
-                j_info["init_qpos"] = np.concatenate([l_info["pos"] * morph.scale, l_info["quat"]])
+                j_info["init_qpos"] = np.concatenate([l_info["pos"] * _scale_vec3, l_info["quat"]])
 
         # Only parse joint dynamics and drive API for non-fixed and non-free joints
         if joint_type not in (gs.JOINT_TYPE.FIXED, gs.JOINT_TYPE.FREE):
@@ -425,20 +430,26 @@ def _parse_link(
 
         j_infos.append(j_info)
 
-    if abs(1.0 - morph.scale) > gs.EPS:
-        l_info["pos"] *= morph.scale
+    # morph.scale 可以是标量 (各向同性) 或 3 向量 (各轴不同, 如 BEHAVIOR 场景实例)。
+    # 位置按轴逐元素缩放; 惯量量纲只对各向同性定义良好, 非均匀时退化为等效均匀
+    # 标量 (几何均值) —— 对 fixed 实体无影响, 对可动实体只是近似。
+    scale_arr = np.atleast_1d(np.asarray(morph.scale, dtype=gs.np_float))
+    scale_vec = np.broadcast_to(scale_arr, (3,)).astype(gs.np_float)  # (3,) 各轴
+    scale_uni = float(np.prod(scale_vec) ** (1.0 / 3.0))  # 等效均匀标量, 用于惯量
+    if np.any(np.abs(1.0 - scale_vec) > gs.EPS):
+        l_info["pos"] = l_info["pos"] * scale_vec
         if l_info.get("inertial_pos") is not None:
-            l_info["inertial_pos"] *= morph.scale
+            l_info["inertial_pos"] = l_info["inertial_pos"] * scale_vec
         if l_info.get("inertial_mass") is not None:
-            l_info["inertial_mass"] *= morph.scale**3
+            l_info["inertial_mass"] *= scale_uni**3
         if l_info.get("inertial_i") is not None:
-            l_info["inertial_i"] *= morph.scale**5
+            l_info["inertial_i"] *= scale_uni**5
         l_info["invweight"][:] = -1.0
         for j_info in j_infos:
-            j_info["pos"] *= morph.scale
+            j_info["pos"] = j_info["pos"] * scale_vec
             # TODO: parse actuator in USD articulation, now all joints are considered to have actuators
-            j_info["dofs_act_gain"] *= morph.scale**3
-            j_info["dofs_act_bias"] *= morph.scale**3
+            j_info["dofs_act_gain"] *= scale_uni**3
+            j_info["dofs_act_bias"] *= scale_uni**3
             j_info["dofs_invweight"][:] = -1.0
 
     return l_info, j_infos
